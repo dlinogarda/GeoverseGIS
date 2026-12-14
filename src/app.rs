@@ -94,9 +94,11 @@ pub enum Action {
     Quit,
     SaveLayerAs(u64, &'static str, &'static str),
     SelectLayer(u64),
+    ToggleLayerSelection(u64),
+    SelectAllLayers,
     RemoveLayer,
-    RaiseLayer,
-    LowerLayer,
+    RemoveLayers(Vec<u64>),
+    ReorderLayers(Vec<u64>, Option<u64>),
     ZoomToLayer,
     ZoomToAll,
     SetProjectCrs(String),
@@ -1232,23 +1234,19 @@ impl App {
                     self.open_paths(paths);
                 }
             }
-            Action::SelectLayer(id) => self.layers.selected = Some(id),
-            Action::RemoveLayer => {
-                if let Some(id) = self.layers.selected {
-                    if let Some(l) = self.layers.remove(id) {
-                        self.raster_display_drafts.remove(&id);
-                        self.log.info(format!("Removed {}", l.name));
-                    }
-                }
-            }
-            Action::RaiseLayer => {
-                if let Some(id) = self.layers.selected {
-                    self.layers.raise(id);
-                }
-            }
-            Action::LowerLayer => {
-                if let Some(id) = self.layers.selected {
-                    self.layers.lower(id);
+            Action::SelectLayer(id) => self.layers.select(id),
+            Action::ToggleLayerSelection(id) => self.layers.toggle_selection(id),
+            Action::SelectAllLayers => self.layers.select_all(),
+            Action::RemoveLayer => self.remove_layers(self.layers.selected_ids()),
+            Action::RemoveLayers(ids) => self.remove_layers(ids),
+            Action::ReorderLayers(ids, before) => {
+                self.layers.move_before(&ids, before);
+                if let Some(id) = ids
+                    .first()
+                    .copied()
+                    .filter(|id| !self.layers.is_selected(*id))
+                {
+                    self.layers.select(id);
                 }
             }
             Action::ZoomToLayer => {
@@ -1291,7 +1289,7 @@ impl App {
             }
             Action::ZoomToLayerId(id) => {
                 if let Some(extent) = self.layers.get(id).map(|l| l.extent) {
-                    self.layers.selected = Some(id);
+                    self.layers.select(id);
                     if !self.view.fit_extent(&extent) {
                         self.log.warn("That layer has no usable extent.");
                     }
@@ -1395,6 +1393,26 @@ impl App {
             }
         }
         ctx.request_repaint();
+    }
+
+    fn remove_layers(&mut self, ids: Vec<u64>) {
+        let mut removed = Vec::new();
+        for id in ids {
+            if let Some(layer) = self.layers.remove(id) {
+                self.raster_display_drafts.remove(&id);
+                removed.push(layer.name);
+            }
+        }
+        match removed.len() {
+            0 => {}
+            1 => self.log.info(format!(
+                "Removed {} from the project; source file kept.",
+                removed[0]
+            )),
+            count => self.log.info(format!(
+                "Removed {count} layers from the project; source files kept."
+            )),
+        }
     }
 
     fn collect_jobs(&mut self, ctx: &egui::Context) {
@@ -2534,6 +2552,449 @@ fn load_vector(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn prepared_test_layer(path: PathBuf) -> Prepared {
+        let extent = crate::geo::Extent::new(0.0, 0.0, 1.0, 1.0);
+        Prepared::Vector {
+            info: Box::new(vector::VectorInfo {
+                path,
+                driver: "GeoJSON".into(),
+                layers: vec![],
+            }),
+            layer_name: "test".into(),
+            data: Box::new(vector::LoadedVector {
+                features: vec![],
+                extent,
+                crs: None,
+                fields: vec![],
+                truncated: false,
+                total_features: None,
+            }),
+            geometry_crs: Some(Crs::wgs84()),
+            sensor: None,
+            notes: vec![],
+        }
+    }
+
+    #[test]
+    fn deleting_one_several_or_all_layers_preserves_source_files_and_project_state() {
+        let dir =
+            std::env::temp_dir().join(format!("geoversegis-delete-layers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::default();
+        let mut ids = Vec::new();
+        let mut files = Vec::new();
+        for name in ["a", "b", "c", "d"] {
+            let path = dir.join(format!("{name}.geojson"));
+            let contents = format!("source contents for {name}");
+            std::fs::write(&path, &contents).unwrap();
+            app.apply_prepared(&ctx, prepared_test_layer(path.clone()));
+            let id = app.layers.selected.unwrap();
+            app.raster_display_drafts.insert(id, (vec![1], 2.0));
+            ids.push(id);
+            files.push((path, contents));
+        }
+        app.saved_project_state = Some(app.project_snapshot());
+        // A context-menu deletion targets that row, even when another is active.
+        app.handle(Action::RemoveLayers(vec![ids[1], ids[1], 9999]), &ctx);
+        assert!(app.layers.get(ids[1]).is_none());
+        assert!(!app.raster_display_drafts.contains_key(&ids[1]));
+        assert_eq!(app.layers.selected, Some(ids[3]));
+        assert!(app.project_dirty());
+        app.handle(Action::SelectLayer(ids[0]), &ctx);
+        app.handle(Action::ToggleLayerSelection(ids[2]), &ctx);
+        app.handle(Action::RemoveLayer, &ctx);
+        assert_eq!(
+            app.layers.iter().map(|l| l.id).collect::<Vec<_>>(),
+            vec![ids[3]]
+        );
+        app.handle(Action::SelectAllLayers, &ctx);
+        app.handle(Action::RemoveLayer, &ctx);
+        assert!(app.layers.is_empty());
+        assert_eq!(app.layers.selected, None);
+        assert!(app.raster_display_drafts.is_empty());
+        assert!(app.project_snapshot().layers.is_empty());
+        for (path, contents) in files {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), contents);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_late_display_update_does_not_restore_a_deleted_layer() {
+        let ctx = egui::Context::default();
+        let mut app = App::default();
+        let path = PathBuf::from("/tmp/geoversegis-late-layer.geojson");
+        app.apply_prepared(&ctx, prepared_test_layer(path.clone()));
+        let id = app.layers.selected.unwrap();
+        let saved = app.project_snapshot().layers;
+        let (release, wait) = std::sync::mpsc::channel();
+        let job = app.jobs.spawn("Updating test layer", move |_| {
+            wait.recv().unwrap();
+            Ok(JobOutput::message("updated").with_prepared(prepared_test_layer(path)))
+        });
+        app.layer_updates.insert(job, (vec![id], saved, None));
+        app.handle(Action::RemoveLayer, &ctx);
+        release.send(()).unwrap();
+        drain_jobs(&mut app, &ctx);
+        assert!(app.layers.is_empty());
+        assert_eq!(app.layers.selected, None);
+        assert!(app.layer_updates.is_empty());
+    }
+
+    fn layer_panel_frame(
+        ctx: &egui::Context,
+        app: &mut App,
+        events: Vec<egui::Event>,
+        focus_layers: bool,
+    ) -> Option<Action> {
+        layer_panel_frame_output(ctx, app, events, focus_layers).0
+    }
+
+    fn layer_panel_frame_output(
+        ctx: &egui::Context,
+        app: &mut App,
+        events: Vec<egui::Event>,
+        focus_layers: bool,
+    ) -> (Option<Action>, egui::FullOutput) {
+        let mut action = None;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 700.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::SidePanel::left("layer_interaction_test")
+                    .exact_width(230.0)
+                    .show(ctx, |ui| {
+                        if focus_layers {
+                            ui.memory_mut(|m| {
+                                m.request_focus(ui.id().with("layer_selection_keys"))
+                            });
+                        }
+                        action = ui::panels::layers_panel(ui, app);
+                    });
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.tool_search)
+                            .id(egui::Id::new("test_text_editor")),
+                    );
+                });
+            },
+        );
+        (action, output)
+    }
+
+    fn pointer_button(
+        pos: egui::Pos2,
+        button: egui::PointerButton,
+        pressed: bool,
+    ) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+
+    fn layer_name_position(ctx: &egui::Context, id: u64) -> egui::Pos2 {
+        ctx.read_response(egui::Id::new(("geoversegis_layer_details", id)).with("toggle"))
+            .unwrap()
+            .rect
+            .center()
+            + egui::vec2(70.0, 0.0)
+    }
+
+    #[test]
+    fn dragging_a_layer_moves_it_up_and_down_and_ignores_drops_outside_the_list() {
+        let ctx = egui::Context::default();
+        let mut app = App::default();
+        let mut ids = Vec::new();
+        for name in ["first.geojson", "second.geojson", "third.geojson"] {
+            app.apply_prepared(&ctx, prepared_test_layer(PathBuf::from(name)));
+            let id = app.layers.selected.unwrap();
+            ids.push(id);
+            egui::collapsing_header::CollapsingState::load_with_default_open(
+                &ctx,
+                egui::Id::new(("geoversegis_layer_details", id)),
+                false,
+            )
+            .store(&ctx);
+        }
+        layer_panel_frame(&ctx, &mut app, vec![], false);
+        app.saved_project_state = Some(app.project_snapshot());
+        for (source, target, offset, expected) in [
+            (ids[0], ids[2], -8.0, vec![ids[0], ids[2], ids[1]]),
+            (ids[0], ids[1], 8.0, vec![ids[2], ids[1], ids[0]]),
+        ] {
+            let start = layer_name_position(&ctx, source);
+            let end = layer_name_position(&ctx, target) + egui::vec2(0.0, offset);
+            layer_panel_frame(
+                &ctx,
+                &mut app,
+                pointer_button(start, egui::PointerButton::Primary, true),
+                false,
+            );
+            layer_panel_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(end)], false);
+            let action = layer_panel_frame(
+                &ctx,
+                &mut app,
+                pointer_button(end, egui::PointerButton::Primary, false),
+                false,
+            )
+            .unwrap();
+            assert!(matches!(action, Action::ReorderLayers(_, _)));
+            let drop_description = match &action {
+                Action::ReorderLayers(moving, before) => {
+                    format!("moving {moving:?} before {before:?}, pointer {start:?} -> {end:?}")
+                }
+                _ => unreachable!(),
+            };
+            app.handle(action, &ctx);
+            assert_eq!(
+                app.layers.iter().map(|l| l.id).collect::<Vec<_>>(),
+                expected,
+                "{drop_description}"
+            );
+            layer_panel_frame(&ctx, &mut app, vec![], false);
+            // egui hit testing uses the preceding pass's widget rectangles.
+            // Settle the new order before beginning the next independent drag.
+            layer_panel_frame(&ctx, &mut app, vec![], false);
+        }
+        let start = layer_name_position(&ctx, ids[1]);
+        let outside = egui::pos2(600.0, 400.0);
+        layer_panel_frame(
+            &ctx,
+            &mut app,
+            pointer_button(start, egui::PointerButton::Primary, true),
+            false,
+        );
+        layer_panel_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(outside)],
+            false,
+        );
+        assert!(layer_panel_frame(
+            &ctx,
+            &mut app,
+            pointer_button(outside, egui::PointerButton::Primary, false),
+            false
+        )
+        .is_none());
+        assert_eq!(
+            app.layers.iter().map(|l| l.id).collect::<Vec<_>>(),
+            vec![ids[2], ids[1], ids[0]]
+        );
+        assert_eq!(app.layers.selected, Some(ids[0]));
+    }
+
+    fn painted_labels(output: &egui::FullOutput) -> Vec<(String, egui::Pos2)> {
+        fn collect(shape: &egui::epaint::Shape, labels: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => labels.push((
+                    text.galley.text().into(),
+                    text.pos + text.galley.size() * 0.5,
+                )),
+                egui::epaint::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect(shape, labels);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut labels = Vec::new();
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut labels);
+        }
+        labels
+    }
+
+    #[test]
+    fn layer_actions_live_in_the_right_click_menu_and_target_the_clicked_layer() {
+        let ctx = egui::Context::default();
+        let mut app = App::default();
+        app.apply_prepared(&ctx, prepared_test_layer(PathBuf::from("first.geojson")));
+        let target = app.layers.selected.unwrap();
+        app.apply_prepared(&ctx, prepared_test_layer(PathBuf::from("second.geojson")));
+        let (_, output) = layer_panel_frame_output(&ctx, &mut app, vec![], false);
+        let labels = painted_labels(&output);
+        for forbidden in [
+            "Move up",
+            "Move down",
+            "Zoom to",
+            "Save As…",
+            "Delete layer",
+        ] {
+            assert!(
+                !labels.iter().any(|(text, _)| text == forbidden),
+                "action still in the layer panel: {forbidden}"
+            );
+        }
+        let position = layer_name_position(&ctx, target);
+        for pressed in [true, false] {
+            layer_panel_frame(
+                &ctx,
+                &mut app,
+                pointer_button(position, egui::PointerButton::Secondary, pressed),
+                false,
+            );
+        }
+        let (_, output) = layer_panel_frame_output(&ctx, &mut app, vec![], false);
+        let labels = painted_labels(&output);
+        for expected in [
+            "Zoom to layer",
+            "Save As…",
+            "Delete layer",
+            "Select all layers",
+        ] {
+            assert!(
+                labels.iter().any(|(text, _)| text == expected),
+                "missing context action: {expected}; labels: {labels:?}"
+            );
+        }
+        let delete = labels
+            .iter()
+            .find(|(text, _)| text == "Delete layer")
+            .unwrap()
+            .1;
+        layer_panel_frame(
+            &ctx,
+            &mut app,
+            pointer_button(delete, egui::PointerButton::Primary, true),
+            false,
+        );
+        let action = layer_panel_frame(
+            &ctx,
+            &mut app,
+            pointer_button(delete, egui::PointerButton::Primary, false),
+            false,
+        )
+        .unwrap();
+        assert!(matches!(&action, Action::RemoveLayers(ids) if *ids == vec![target]));
+        app.handle(action, &ctx);
+        assert!(app.layers.get(target).is_none());
+        assert_eq!(app.layers.len(), 1);
+    }
+
+    #[test]
+    fn layer_shortcuts_select_and_delete_without_stealing_text_editor_keys() {
+        let ctx = egui::Context::default();
+        let mut app = App::default();
+        for name in ["a", "b"] {
+            app.apply_prepared(&ctx, prepared_test_layer(PathBuf::from(name)));
+        }
+        layer_panel_frame(&ctx, &mut app, vec![], true);
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let action = layer_panel_frame(
+            &ctx,
+            &mut app,
+            vec![key(egui::Key::A, egui::Modifiers::COMMAND)],
+            false,
+        )
+        .unwrap();
+        assert!(matches!(action, Action::SelectAllLayers));
+        app.handle(action, &ctx);
+        assert_eq!(app.layers.selected_ids().len(), 2);
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new("test_text_editor")));
+        assert!(layer_panel_frame(
+            &ctx,
+            &mut app,
+            vec![key(egui::Key::Delete, egui::Modifiers::NONE)],
+            false
+        )
+        .is_none());
+        assert_eq!(app.layers.len(), 2);
+        layer_panel_frame(&ctx, &mut app, vec![], true);
+        let action = layer_panel_frame(
+            &ctx,
+            &mut app,
+            vec![key(egui::Key::Delete, egui::Modifiers::NONE)],
+            false,
+        )
+        .unwrap();
+        assert!(matches!(action, Action::RemoveLayer));
+        app.handle(action, &ctx);
+        assert!(app.layers.is_empty());
+    }
+
+    #[test]
+    fn selected_layer_can_collapse_and_stays_collapsed_after_reselection() {
+        let ctx = egui::Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.0);
+        let mut app = App::default();
+        app.apply_prepared(&ctx, prepared_test_layer(PathBuf::from("first")));
+        let first = app.layers.selected.unwrap();
+        app.apply_prepared(
+            &ctx,
+            prepared_test_layer(PathBuf::from(format!("second{}", "_long_name".repeat(100)))),
+        );
+        let second = app.layers.selected.unwrap();
+        layer_panel_frame(&ctx, &mut app, vec![], false);
+        let state_id = egui::Id::new(("geoversegis_layer_details", second));
+        let arrow = ctx
+            .read_response(state_id.with("toggle"))
+            .unwrap()
+            .rect
+            .center();
+        let next_arrow_id = egui::Id::new(("geoversegis_layer_details", first)).with("toggle");
+        let expanded_gap = ctx.read_response(next_arrow_id).unwrap().rect.top() - arrow.y;
+        for pressed in [true, false] {
+            layer_panel_frame(
+                &ctx,
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(arrow),
+                    egui::Event::PointerButton {
+                        pos: arrow,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                false,
+            );
+        }
+        layer_panel_frame(&ctx, &mut app, vec![], false);
+        let collapsed_gap = ctx.read_response(next_arrow_id).unwrap().rect.top() - arrow.y;
+        assert!(
+            collapsed_gap < 25.0,
+            "a collapsed layer still occupied multiple lines: {collapsed_gap}"
+        );
+        assert!(expanded_gap > collapsed_gap + 25.0);
+        assert!(
+            !egui::collapsing_header::CollapsingState::load(&ctx, state_id)
+                .unwrap()
+                .is_open()
+        );
+        assert_eq!(app.layers.selected, Some(second));
+        app.handle(Action::SelectLayer(first), &ctx);
+        layer_panel_frame(&ctx, &mut app, vec![], false);
+        app.handle(Action::SelectLayer(second), &ctx);
+        layer_panel_frame(&ctx, &mut app, vec![], false);
+        assert!(
+            !egui::collapsing_header::CollapsingState::load(&ctx, state_id)
+                .unwrap()
+                .is_open()
+        );
+        assert_eq!(app.layers.selected, Some(second));
+    }
 
     #[test]
     fn ai_processing_targets_the_requested_layer_and_defaults_to_temporary_output() {

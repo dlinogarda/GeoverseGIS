@@ -8,6 +8,10 @@ use crate::crs;
 use crate::layer::{LayerData, LayerSource};
 use crate::tools::{self, DistanceUnit, IndexKind, EXPORT_FORMATS};
 
+struct LayerDrag {
+    ids: Vec<u64>,
+}
+
 /// The layer list, with visibility, ordering and selection.
 pub fn layers_panel(ui: &mut egui::Ui, app: &mut App) -> Option<Action> {
     let mut action = None;
@@ -33,23 +37,67 @@ pub fn layers_panel(ui: &mut egui::Ui, app: &mut App) -> Option<Action> {
     }
 
     let selected = app.layers.selected;
+    let selected_ids = app.layers.selected_ids();
+    let selection_focus = ui.interact(
+        ui.max_rect(),
+        ui.id().with("layer_selection_keys"),
+        egui::Sense::focusable_noninteractive(),
+    );
     let ids: Vec<u64> = app.layers.iter().map(|l| l.id).collect();
 
-    egui::ScrollArea::vertical()
+    let mut list = egui::ScrollArea::vertical()
+        .id_salt("layer_list")
         .max_height(ui.available_height() * 0.55)
         .show(ui, |ui| {
+            let mut rows = Vec::new();
             for id in &ids {
                 let loading = app.layer_is_loading(*id);
+                let mut details_state =
+                    egui::collapsing_header::CollapsingState::load_with_default_open(
+                        ui.ctx(),
+                        egui::Id::new(("geoversegis_layer_details", *id)),
+                        true,
+                    );
                 let Some(layer) = app.layers.get_mut(*id) else {
                     continue;
                 };
-                let is_selected = selected == Some(*id);
+                let is_selected = selected_ids.contains(id);
                 let icon = match layer.data {
                     LayerData::Raster(_) => "▦",
                     LayerData::Vector(_) => "◇",
                 };
                 let details = layer.details();
-                ui.horizontal(|ui| {
+                let row = ui.horizontal(|ui| {
+                    let (_, rect) =
+                        ui.allocate_space(egui::vec2(16.0, ui.spacing().interact_size.y));
+                    let toggle = ui.interact(
+                        rect,
+                        details_state.id().with("toggle"),
+                        egui::Sense::click(),
+                    );
+                    if toggle.clicked() {
+                        if selected == Some(*id) {
+                            details_state.toggle(ui);
+                        } else {
+                            details_state.set_open(true);
+                            action = Some(Action::SelectLayer(*id));
+                        }
+                        selection_focus.request_focus();
+                    }
+                    egui::collapsing_header::paint_default_icon(
+                        ui,
+                        if selected == Some(*id) && details_state.is_open() {
+                            1.0
+                        } else {
+                            0.0
+                        },
+                        &toggle,
+                    );
+                    toggle.on_hover_text(if selected == Some(*id) && details_state.is_open() {
+                        "Collapse layer details to one line"
+                    } else {
+                        "Expand layer details"
+                    });
                     ui.checkbox(&mut layer.visible, "")
                         .on_hover_text("Show or hide this layer");
                     let label = format!(
@@ -61,20 +109,70 @@ pub fn layers_panel(ui: &mut egui::Ui, app: &mut App) -> Option<Action> {
                             ""
                         }
                     );
-                    let response = ui
-                        .selectable_label(is_selected, label)
-                        .on_hover_text(details);
+                    let response = ui.push_id(("layer_name", *id), |ui| ui
+                        .add(
+                            egui::Button::new(label.replace(['\r', '\n'], " "))
+                                .selected(is_selected)
+                                .frame(false)
+                                .sense(egui::Sense::click_and_drag())
+                                .truncate(),
+                        )).inner
+                        .on_hover_cursor(egui::CursorIcon::Grab)
+                        .on_hover_text(format!(
+                            "{}\n{details}\nDrag up or down to reorder. Right-click for layer actions.\nCtrl/Cmd-click to select multiple layers.",
+                            layer.name
+                        ));
+                    response.dnd_set_drag_payload(LayerDrag {
+                        ids: if is_selected { selected_ids.clone() } else { vec![*id] },
+                    });
+                    if response.dragged() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    }
                     response.context_menu(|ui| {
+                        if ui.button("Zoom to layer").clicked() {
+                            action = Some(Action::ZoomToLayerId(*id));
+                            ui.close_menu();
+                        }
                         if let Some(a) = save_as_menu(ui, layer) {
                             action = Some(a);
                         }
+                        ui.separator();
+                        let targets = if is_selected {
+                            selected_ids.clone()
+                        } else {
+                            vec![*id]
+                        };
+                        let label = if targets.len() > 1 {
+                            format!("Delete selected layers ({})", targets.len())
+                        } else {
+                            "Delete layer".into()
+                        };
+                        if ui
+                            .button(label)
+                            .on_hover_text("Remove from the project; source files are kept.")
+                            .clicked()
+                        {
+                            action = Some(Action::RemoveLayers(targets));
+                            ui.close_menu();
+                        }
+                        if ui.button("Select all layers").clicked() {
+                            action = Some(Action::SelectAllLayers);
+                            selection_focus.request_focus();
+                            ui.close_menu();
+                        }
                     });
                     if response.clicked() {
-                        action = Some(Action::SelectLayer(*id));
+                        action = Some(if ui.input(|i| i.modifiers.command || i.modifiers.ctrl) {
+                            Action::ToggleLayerSelection(*id)
+                        } else {
+                            Action::SelectLayer(*id)
+                        });
+                        selection_focus.request_focus();
                     }
                 });
-                if is_selected {
-                    ui.indent("layer_detail", |ui| {
+                let mut row_rect = row.response.rect;
+                if selected == Some(*id) {
+                    let body = details_state.show_body_indented(&row.response, ui, |ui| {
                         ui.weak(layer.kind_label());
                         if layer.is_temporary() {
                             ui.small("Temporary result — Save As to keep it.");
@@ -95,45 +193,86 @@ pub fn layers_panel(ui: &mut egui::Ui, app: &mut App) -> Option<Action> {
                                 .show_value(false),
                         );
                     });
+                    if let Some(body) = body {
+                        row_rect = row_rect.union(body.response.rect);
+                    }
                 }
+                details_state.store(ui.ctx());
+                rows.push((*id, row_rect));
             }
+            ui.add_space(8.0);
+            rows
         });
 
-    ui.separator();
-    ui.horizontal_wrapped(|ui| {
-        let has_selection = app.layers.selected.is_some();
-        if ui
-            .add_enabled(has_selection, egui::Button::new("Zoom to"))
-            .clicked()
+    if let Some(payload) = egui::DragAndDrop::payload::<LayerDrag>(ui.ctx()) {
+        if let Some(pointer) = ui
+            .input(|i| i.pointer.hover_pos())
+            .filter(|pos| list.inner_rect.contains(*pos))
         {
-            action = Some(Action::ZoomToLayer);
-        }
-        if ui
-            .add_enabled(has_selection, egui::Button::new("▲"))
-            .on_hover_text("Move up")
-            .clicked()
-        {
-            action = Some(Action::RaiseLayer);
-        }
-        if ui
-            .add_enabled(has_selection, egui::Button::new("▼"))
-            .on_hover_text("Move down")
-            .clicked()
-        {
-            action = Some(Action::LowerLayer);
-        }
-        if ui
-            .add_enabled(has_selection, egui::Button::new("Remove"))
-            .clicked()
-        {
-            action = Some(Action::RemoveLayer);
-        }
-        if let Some(layer) = app.layers.selected() {
-            if let Some(a) = save_as_menu(ui, layer) {
-                action = Some(a);
+            let insertion = list
+                .inner
+                .iter()
+                .position(|(_, rect)| pointer.y < rect.center().y)
+                .unwrap_or(list.inner.len());
+            let before = list.inner.get(insertion).map(|(id, _)| *id);
+            let y = list
+                .inner
+                .get(insertion)
+                .map(|(_, rect)| rect.top())
+                .or_else(|| list.inner.last().map(|(_, rect)| rect.bottom()))
+                .unwrap_or(pointer.y);
+            let painter = ui.painter().with_clip_rect(list.inner_rect);
+            painter.line_segment(
+                [
+                    egui::pos2(list.inner_rect.left(), y),
+                    egui::pos2(list.inner_rect.right(), y),
+                ],
+                egui::Stroke::new(2.0_f32, ui.visuals().selection.bg_fill),
+            );
+            if ui.input(|i| i.pointer.any_released()) {
+                action = Some(Action::ReorderLayers(payload.ids.clone(), before));
+                egui::DragAndDrop::clear_payload(ui.ctx());
+                selection_focus.request_focus();
+            } else {
+                // Keep long lists usable while holding a layer at either edge.
+                let direction = if pointer.y < list.inner_rect.top() + 20.0 {
+                    -1.0
+                } else if pointer.y > list.inner_rect.bottom() - 20.0 {
+                    1.0
+                } else {
+                    0.0
+                };
+                let offset = (list.state.offset.y
+                    + direction * ui.input(|i| i.stable_dt).min(0.05) * 300.0)
+                    .clamp(
+                        0.0,
+                        (list.content_size.y - list.inner_rect.height()).max(0.0),
+                    );
+                if offset != list.state.offset.y {
+                    list.state.offset.y = offset;
+                    list.state.store(ui.ctx(), list.id);
+                    ui.ctx().request_repaint();
+                }
             }
         }
-    });
+    }
+    if selected_ids.len() > 1 {
+        ui.small(format!(
+            "{} of {} layers selected",
+            selected_ids.len(),
+            ids.len()
+        ));
+    }
+
+    // Only the layer list owns these shortcuts. Text editors, consoles and
+    // the assistant keep their normal Select All and Delete behavior.
+    if action.is_none() && selection_focus.has_focus() {
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::A)) {
+            action = Some(Action::SelectAllLayers);
+        } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)) {
+            action = Some(Action::RemoveLayer);
+        }
+    }
 
     action
 }

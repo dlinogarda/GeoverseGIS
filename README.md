@@ -93,6 +93,20 @@ a working interpreter for Python processing and the Python console.
 current image. Reload and project CRS changes retain layer order, selection,
 styles and raster display settings. These settings are saved in `.gvg` projects.
 
+Right-click a layer for **Zoom to layer**, **Save As**, **Delete layer** and
+**Select all layers**. Select all, then right-click and choose **Delete selected
+layers** to remove every layer, or Ctrl/Cmd-click several layers to delete a
+subset. With the layer list focused, Ctrl/Cmd+A selects all and Delete removes
+the selection. Removing layers keeps their source files.
+
+Drag a layer name up or down to change its drawing order; the insertion line
+shows where it will land. Dragging a selected group moves it together while
+preserving the order within the group. Hold near the top or bottom of a long
+list to scroll while dragging. Layer actions live in the right-click menu.
+Click the arrow beside a layer to expand or collapse its details. A collapsed
+layer stays on one line even while selected; clicking its name again keeps the
+details collapsed until you reopen them with the arrow.
+
 A multispectral stack may need a product-specific band combination. The default
 RGB fallback uses the first three data bands when colour metadata is absent;
 choose the bands explicitly for true-colour or false-colour composites.
@@ -303,10 +317,12 @@ cargo build --release --locked -j 4
 ./target/release/geoversegis --check
 ```
 
-The current suite has **300 Rust tests and 35 Python tests**. Coverage includes
+The current suite has **309 Rust tests and 35 Python tests**. Coverage includes
 real GDAL/OGR processing and exports, project round trips, NoData, REPL input,
 RGB/grayscale previews, band changes, reload preservation, failed reprojection,
-source-file protection, compact panel layouts, separate assistant modes,
+source-file protection, layer selection/deletion, dragging and context menus,
+collapsible layer details,
+compact panel layouts, separate assistant modes,
 Codex protocol and approval handling, and temporary-result cleanup. Integration tests that need
 external components skip their checks when those components are unavailable;
 run `--check` before interpreting results on another machine.

@@ -270,7 +270,9 @@ impl Layer {
 pub struct LayerSet {
     layers: Vec<Layer>,
     next_id: u64,
+    /// The active layer, used by tools and the properties controls.
     pub selected: Option<u64>,
+    multi_selection: std::collections::HashSet<u64>,
 }
 
 impl LayerSet {
@@ -279,27 +281,84 @@ impl LayerSet {
         layer.id = self.next_id;
         let id = layer.id;
         self.layers.insert(0, layer);
-        self.selected = Some(id);
+        self.select(id);
         id
+    }
+
+    pub fn select(&mut self, id: u64) {
+        if self.get(id).is_some() {
+            self.selected = Some(id);
+            self.multi_selection.clear();
+        }
+    }
+
+    pub fn select_all(&mut self) {
+        self.multi_selection = self.layers.iter().map(|layer| layer.id).collect();
+        if self.selected().is_none() {
+            self.selected = self.layers.first().map(|layer| layer.id);
+        }
+    }
+
+    pub fn toggle_selection(&mut self, id: u64) {
+        if self.get(id).is_none() {
+            return;
+        }
+        let mut selection: std::collections::HashSet<_> = self.selected_ids().into_iter().collect();
+        if selection.remove(&id) {
+            if self.selected == Some(id) {
+                self.selected = self
+                    .layers
+                    .iter()
+                    .find(|l| selection.contains(&l.id))
+                    .map(|l| l.id);
+            }
+        } else {
+            selection.insert(id);
+            self.selected = Some(id);
+        }
+        self.multi_selection = selection;
+    }
+
+    pub fn is_selected(&self, id: u64) -> bool {
+        self.selected.is_some_and(|active| {
+            id == active
+                || (self.multi_selection.contains(&active) && self.multi_selection.contains(&id))
+        })
+    }
+
+    /// Selected ids in layer-list order. Direct active-layer changes still
+    /// behave as a single selection unless that layer belongs to the group.
+    pub fn selected_ids(&self) -> Vec<u64> {
+        self.layers
+            .iter()
+            .filter(|l| self.is_selected(l.id))
+            .map(|l| l.id)
+            .collect()
     }
 
     pub fn remove(&mut self, id: u64) -> Option<Layer> {
         let pos = self.layers.iter().position(|l| l.id == id)?;
+        let mut selection: std::collections::HashSet<_> = self.selected_ids().into_iter().collect();
         let removed = self.layers.remove(pos);
+        selection.remove(&id);
         if self.selected == Some(id) {
             // Select the layer that took its place, or the new last one.
             self.selected = self
                 .layers
-                .get(pos)
+                .iter()
+                .find(|l| selection.contains(&l.id))
+                .or_else(|| self.layers.get(pos))
                 .or_else(|| self.layers.last())
                 .map(|l| l.id);
         }
+        self.multi_selection = selection;
         Some(removed)
     }
 
     pub fn clear(&mut self) {
         self.layers.clear();
         self.selected = None;
+        self.multi_selection.clear();
     }
 
     pub fn get(&self, id: u64) -> Option<&Layer> {
@@ -361,6 +420,30 @@ impl LayerSet {
             }
             _ => false,
         }
+    }
+
+    /// Move one or more layers to an insertion point in the list. Preserve
+    /// their relative order, ids, data, style and selection. None means last.
+    pub fn move_before(&mut self, ids: &[u64], before: Option<u64>) -> bool {
+        let boundary = match before {
+            Some(id) => match self.layers.iter().position(|layer| layer.id == id) {
+                Some(index) => index,
+                None => return false,
+            },
+            None => self.layers.len(),
+        };
+        let moving: std::collections::HashSet<_> = ids.iter().copied().collect();
+        let insertion = self.layers[..boundary]
+            .iter()
+            .filter(|layer| !moving.contains(&layer.id))
+            .count();
+        let original: Vec<_> = self.layers.iter().map(|layer| layer.id).collect();
+        let (moved, mut remaining): (Vec<_>, Vec<_>) = std::mem::take(&mut self.layers)
+            .into_iter()
+            .partition(|layer| moving.contains(&layer.id));
+        remaining.splice(insertion..insertion, moved);
+        self.layers = remaining;
+        original != self.layers.iter().map(|layer| layer.id).collect::<Vec<_>>()
     }
 
     /// Union of every visible layer's extent, which is what "zoom to all"
@@ -470,6 +553,54 @@ mod tests {
     }
 
     #[test]
+    fn multiple_selection_can_toggle_select_all_and_return_to_one_layer() {
+        let mut set = LayerSet::default();
+        set.select_all();
+        assert!(set.selected_ids().is_empty());
+        let a = set.add(stub("a", Extent::EMPTY));
+        let b = set.add(stub("b", Extent::EMPTY));
+        let c = set.add(stub("c", Extent::EMPTY));
+        set.toggle_selection(a);
+        assert_eq!(set.selected_ids(), vec![c, a]);
+        assert_eq!(set.selected, Some(a));
+        set.toggle_selection(a);
+        assert_eq!(set.selected_ids(), vec![c]);
+        assert_eq!(set.selected, Some(c));
+        set.toggle_selection(c);
+        assert!(set.selected_ids().is_empty());
+        assert_eq!(set.selected, None);
+        set.select_all();
+        assert_eq!(set.selected_ids(), vec![c, b, a]);
+        set.select(b);
+        assert_eq!(set.selected_ids(), vec![b]);
+        set.toggle_selection(9999);
+        assert_eq!(set.selected_ids(), vec![b]);
+    }
+
+    #[test]
+    fn removing_a_group_keeps_other_layers_and_selects_a_survivor() {
+        let mut set = LayerSet::default();
+        let a = set.add(stub("a", Extent::EMPTY));
+        let b = set.add(stub("b", Extent::EMPTY));
+        let c = set.add(stub("c", Extent::EMPTY));
+        set.toggle_selection(a);
+        for id in set.selected_ids() {
+            set.remove(id).unwrap();
+        }
+        assert_eq!(set.iter().map(|l| l.id).collect::<Vec<_>>(), vec![b]);
+        assert_eq!(set.selected_ids(), vec![b]);
+        set.select_all();
+        for id in set.selected_ids() {
+            set.remove(id).unwrap();
+        }
+        assert!(set.is_empty());
+        assert_eq!(set.selected, None);
+        let fresh = set.add(stub("fresh", Extent::EMPTY));
+        assert!(fresh > c);
+        assert_eq!(set.selected_ids(), vec![fresh]);
+    }
+
+    #[test]
     fn raise_and_lower_respect_the_ends() {
         let mut set = LayerSet::default();
         let bottom = set.add(stub("bottom", Extent::EMPTY));
@@ -484,6 +615,35 @@ mod tests {
             set.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(),
             vec!["top", "bottom"]
         );
+    }
+
+    #[test]
+    fn dragging_layers_preserves_group_order_selection_and_properties() {
+        let mut set = LayerSet::default();
+        let a = set.add(stub("a", Extent::EMPTY));
+        let b = set.add(stub("b", Extent::EMPTY));
+        let c = set.add(stub("c", Extent::EMPTY));
+        let d = set.add(stub("d", Extent::EMPTY));
+        set.get_mut(b).unwrap().opacity = 0.4;
+        set.select(d);
+        set.toggle_selection(b);
+        assert!(set.move_before(&[b, d, b], Some(c)));
+        assert_eq!(
+            set.iter().map(|l| l.id).collect::<Vec<_>>(),
+            vec![d, b, c, a]
+        );
+        assert_eq!(set.selected_ids(), vec![d, b]);
+        assert_eq!(set.selected, Some(b));
+        assert_eq!(set.get(b).unwrap().opacity, 0.4);
+        assert!(set.move_before(&[d], None));
+        assert_eq!(
+            set.iter().map(|l| l.id).collect::<Vec<_>>(),
+            vec![b, c, a, d]
+        );
+        assert!(!set.move_before(&[d], Some(d)));
+        assert!(!set.move_before(&[b], Some(9999)));
+        assert!(!set.move_before(&[9999], None));
+        assert_eq!(set.len(), 4);
     }
 
     #[test]

@@ -344,7 +344,11 @@ fn details(command: Command) -> (&'static str, Icon, &'static str) {
         Selected => ("Layer extent", Icon::Extent, "Zoom to the selected layer"),
         Add => ("Add data", Icon::Folder, "Add raster or vector layers"),
         Reload => ("Reload", Icon::Layers, "Reload the selected layer"),
-        Remove => ("Remove", Icon::Layers, "Remove the selected layer"),
+        Remove => (
+            "Delete",
+            Icon::Layers,
+            "Remove selected layers from the project; source files are kept",
+        ),
         Table => ("Attributes", Icon::Info, "Open the vector attribute table"),
         Metadata => ("Metadata", Icon::Info, "Inspect layer and sensor metadata"),
         Log => ("Log", Icon::Console, "Show processing messages"),
