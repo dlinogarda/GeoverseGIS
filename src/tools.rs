@@ -105,6 +105,19 @@ impl Tool {
         }
     }
 
+    /// The chosen vector export driver determines its actual file extension.
+    pub fn result_extension(&self, params: &Params) -> &'static str {
+        if self.id == "vector_export" {
+            EXPORT_FORMATS
+                .iter()
+                .find(|(driver, _)| *driver == params.export_format)
+                .map(|(_, extension)| *extension)
+                .unwrap_or(self.output_ext)
+        } else {
+            self.output_ext
+        }
+    }
+
     /// Does running this tool require a layer to be selected first?
     pub fn needs_selection(&self) -> bool {
         self.accepts != Accepts::Any
@@ -1395,6 +1408,22 @@ pub fn sensor_args(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temporary_export_extensions_follow_the_selected_driver() {
+        let mut params = Params::default();
+        for &(driver, extension) in EXPORT_FORMATS {
+            params.export_format = driver;
+            assert_eq!(
+                find("vector_export").unwrap().result_extension(&params),
+                extension
+            );
+            assert_eq!(
+                find("raster_calculator").unwrap().result_extension(&params),
+                "tif"
+            );
+        }
+    }
 
     #[test]
     fn processing_tools_run_on_real_raster_vector_and_csv_inputs() {

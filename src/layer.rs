@@ -156,6 +156,10 @@ pub struct Layer {
 }
 
 impl Layer {
+    pub fn is_temporary(&self) -> bool {
+        crate::temporary::is_result(&self.path)
+    }
+
     pub fn source(&self) -> LayerSource {
         match self.data {
             LayerData::Raster(_) => LayerSource::Raster,

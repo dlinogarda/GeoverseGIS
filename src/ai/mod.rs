@@ -8,6 +8,7 @@
 //! and the state machine here is only ever touched from the UI thread, so no
 //! locking is needed beyond the channel.
 
+pub mod chatgpt;
 pub mod http;
 pub mod provider;
 pub mod tools;

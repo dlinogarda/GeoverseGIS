@@ -15,6 +15,7 @@ pub mod log;
 pub mod project;
 pub mod search;
 pub mod sensors;
+pub mod temporary;
 pub mod terminal;
 pub mod tools;
 pub mod transform;

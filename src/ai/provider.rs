@@ -36,7 +36,7 @@ impl Provider {
     pub fn label(&self) -> &'static str {
         match self {
             Provider::Anthropic => "Claude",
-            Provider::OpenAi => "ChatGPT",
+            Provider::OpenAi => "OpenAI API",
         }
     }
 
@@ -678,6 +678,6 @@ mod tests {
         assert_ne!(Provider::Anthropic.endpoint(), Provider::OpenAi.endpoint());
         assert_ne!(Provider::Anthropic.env_var(), Provider::OpenAi.env_var());
         assert_eq!(Provider::Anthropic.label(), "Claude");
-        assert_eq!(Provider::OpenAi.label(), "ChatGPT");
+        assert_eq!(Provider::OpenAi.label(), "OpenAI API");
     }
 }

@@ -52,7 +52,15 @@ pub fn layers_panel(ui: &mut egui::Ui, app: &mut App) -> Option<Action> {
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut layer.visible, "")
                         .on_hover_text("Show or hide this layer");
-                    let label = format!("{icon}  {}", layer.name);
+                    let label = format!(
+                        "{icon}  {}{}",
+                        layer.name,
+                        if layer.is_temporary() {
+                            " [temporary]"
+                        } else {
+                            ""
+                        }
+                    );
                     let response = ui
                         .selectable_label(is_selected, label)
                         .on_hover_text(details);
@@ -68,6 +76,9 @@ pub fn layers_panel(ui: &mut egui::Ui, app: &mut App) -> Option<Action> {
                 if is_selected {
                     ui.indent("layer_detail", |ui| {
                         ui.weak(layer.kind_label());
+                        if layer.is_temporary() {
+                            ui.small("Temporary result — Save As to keep it.");
+                        }
                         if let LayerData::Raster(raster) = &layer.data {
                             let draft = app.raster_display_drafts.entry(*id).or_insert_with(|| {
                                 (raster.display_bands.clone(), raster.stretch_percent)
@@ -522,6 +533,7 @@ pub fn toolbox_panel(ui: &mut egui::Ui, app: &mut App) -> Option<Action> {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.add_space(4.0);
+            ui.small("Results load into Layers from /tmp. Use Save As to keep a result.");
             parameters(ui, app, tool);
             ui.add_space(8.0);
             let ready = available && (!tool.needs_selection() || app.layers.selected().is_some());

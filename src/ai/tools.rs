@@ -114,10 +114,10 @@ pub const AI_TOOLS: &[AiTool] = &[
                       and parameters.",
         schema: r#"{"type":"object","properties":{
             "tool_id":{"type":"string","description":"id from list_geoprocessing_tools"},
-            "layer_id":{"type":"integer"},
-            "output_path":{"type":"string","description":"absolute path to write"},
+            "layer_id":{"type":"integer","description":"required for tools that process a loaded layer; omit for CSV-to-layer"},
+            "output_path":{"type":"string","description":"optional absolute save path; omit for a temporary result loaded into Layers"},
             "parameters":{"type":"object","description":"tool-specific, e.g. {\"buffer_distance\":500,\"buffer_unit\":\"meters\"}"}},
-            "required":["tool_id","layer_id","output_path"],"additionalProperties":false}"#,
+            "required":["tool_id"],"additionalProperties":false}"#,
     },
     AiTool {
         name: "run_console",
@@ -188,11 +188,17 @@ impl ToolCall {
             "run_geoprocessing" => {
                 let tool = self.str_arg("tool_id").unwrap_or("?");
                 let name = gis::find(tool).map(|t| t.name).unwrap_or(tool);
-                format!(
-                    "Run {name} on layer {} and write {}",
-                    self.int_arg("layer_id").unwrap_or(-1),
-                    self.str_arg("output_path").unwrap_or("?")
-                )
+                let output = self
+                    .str_arg("output_path")
+                    .unwrap_or("a temporary layer under /tmp");
+                if gis::find(tool).is_some_and(|tool| !tool.needs_selection()) {
+                    format!("Run {name} and write {output}")
+                } else {
+                    format!(
+                        "Run {name} on layer {} and write {output}",
+                        self.int_arg("layer_id").unwrap_or(-1)
+                    )
+                }
             }
             "run_console" => {
                 let language = self.str_arg("language").unwrap_or("?");
@@ -310,7 +316,7 @@ How to work here:
 - Call list_layers before referring to a layer. Layer ids are not stable \
 across sessions and you cannot guess them.
 - Call list_geoprocessing_tools before run_geoprocessing, and use the \
-parameter names it gives you.
+parameter names it gives you. Omit output_path for a temporary result unless the user asks for a saved file.
 - Distances are interpreted in the units named by the parameter. On a \
 geographic layer, a buffer in metres is handled by projecting to the local \
 UTM zone; say so when it matters.

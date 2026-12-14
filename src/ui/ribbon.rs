@@ -388,7 +388,16 @@ fn enabled(command: Command, app: &App) -> bool {
         All => !app.layers.is_empty(),
         Selected | Reload | Remove | Metadata | Export => app.layers.selected().is_some(),
         Table => app.layers.selected().and_then(|l| l.as_vector()).is_some(),
-        Clear => !app.assistant.is_empty(),
+        Clear => {
+            if app.chatgpt_enabled || app.assistant_mode == crate::ai::chatgpt::Mode::Code {
+                !app.chatgpt.is_busy()
+                    && !app.chatgpt.conversations[app.assistant_mode.index()]
+                        .messages
+                        .is_empty()
+            } else {
+                !app.assistant.is_empty()
+            }
+        }
         Add => !app.jobs.is_busy(),
         Tool(id) => tools::find(id).is_some_and(|t| app.tool_available(t)),
         _ => true,
@@ -423,7 +432,11 @@ fn activate(command: Command, app: &mut App) -> Option<Action> {
             Action::ShowAssistant
         }
         Clear => {
-            app.assistant.clear();
+            if app.chatgpt_enabled || app.assistant_mode == crate::ai::chatgpt::Mode::Code {
+                app.chatgpt.reset(app.assistant_mode);
+            } else {
+                app.assistant.clear();
+            }
             return None;
         }
         Rust => Action::ShowConsole(Some(Language::Rust)),

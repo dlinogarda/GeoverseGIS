@@ -80,6 +80,11 @@ enum ProjectIntent {
 /// enumerable.
 pub enum Action {
     OpenFile,
+    ClearTemporaryResults,
+    ChatGptConnect,
+    ChatGptAsk(crate::ai::chatgpt::Mode, String),
+    ChatGptDecision(usize, bool),
+    ChatGptStop,
     OpenRaster,
     OpenVector,
     NewProject,
@@ -123,6 +128,8 @@ pub struct App {
     pending_project_action: Option<ProjectIntent>,
     project_loading: Option<(crate::job::JobId, PathBuf, crate::project::Document)>,
     allow_close: bool,
+    saved_results:
+        std::collections::HashMap<crate::job::JobId, (u64, PathBuf, crate::project::SavedLayer)>,
     pub layers: LayerSet,
     pub view: MapView,
     pub project_crs: Crs,
@@ -160,6 +167,9 @@ pub struct App {
     // ── consoles and assistant ──
     pub consoles: Consoles,
     pub assistant: Assistant,
+    pub assistant_mode: crate::ai::chatgpt::Mode,
+    pub chatgpt_enabled: bool,
+    pub chatgpt: crate::ai::chatgpt::Client,
     /// Jobs started by an assistant tool call, so their results can be sent
     /// back to the model rather than only logged.
     ai_jobs: std::collections::HashMap<u64, ToolCall>,
@@ -192,6 +202,7 @@ impl Default for App {
             pending_project_action: None,
             project_loading: None,
             allow_close: false,
+            saved_results: Default::default(),
             layers: LayerSet::default(),
             view: MapView::default(),
             project_crs: Crs::wgs84(),
@@ -220,6 +231,9 @@ impl Default for App {
             open_categories: std::collections::HashSet::new(),
             consoles: Consoles::default(),
             assistant: Assistant::default(),
+            assistant_mode: Default::default(),
+            chatgpt_enabled: true,
+            chatgpt: Default::default(),
             ai_jobs: std::collections::HashMap::new(),
             cursor: None,
             script_dir: script_dir(),
@@ -434,18 +448,68 @@ impl App {
             .set_title(format!("Save {} as {driver}", layer.name))
             .add_filter(driver, &[extension])
             .set_file_name(format!("{}_export.{extension}", layer.name))
-            .set_directory(layer.path.parent().unwrap_or(Path::new(".")))
+            .set_directory(if layer.is_temporary() {
+                self.project_path
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .unwrap_or(Path::new("."))
+            } else {
+                layer.path.parent().unwrap_or(Path::new("."))
+            })
             .save_file()
         else {
+            return;
+        };
+        self.save_layer_to(id, output, driver);
+    }
+
+    fn save_layer_to(&mut self, id: u64, output: PathBuf, driver: &'static str) {
+        if self.layer_is_loading(id)
+            || self
+                .saved_results
+                .values()
+                .any(|(layer, _, _)| *layer == id)
+        {
+            self.log
+                .warn("Wait for the current layer update before saving it.");
+            return;
+        }
+        let Some(layer) = self.layers.get(id) else {
             return;
         };
         let input = layer.path.clone();
         let bands = layer.as_raster().map(|r| r.info.band_count());
         let name = layer.as_vector().map(|v| v.layer_name.clone());
-        self.jobs.spawn(format!("Save as {driver}"), move |ctx| {
+        let native = layer.is_temporary()
+            && matches!(
+                (layer.source(), driver),
+                (crate::layer::LayerSource::Raster, "GTiff")
+                    | (crate::layer::LayerSource::Vector, "GPKG")
+            );
+        let index = self.layers.iter().position(|l| l.id == id).unwrap();
+        let mut saved = self.project_snapshot().layers[index].clone();
+        saved.path = output.clone();
+        saved.sub_layer = None;
+        let reload = saved.clone();
+        let target = self.project_crs.clone();
+        let source = input.clone();
+        let job = self.jobs.spawn(format!("Save as {driver}"), move |ctx| {
             ctx.check()?;
-            crate::export::save(&input, &output, driver, bands, name.as_deref())
+            let mut result = crate::export::save(&source, &output, driver, bands, name.as_deref())?;
+            if native {
+                let mut loaded = load_saved_layer(&reload, &target).map_err(|e| {
+                    format!(
+                        "Saved {}, but could not reload it; current layer kept: {e}",
+                        output.display()
+                    )
+                })?;
+                result.prepared.append(&mut loaded.prepared);
+            }
+            Ok(result)
         });
+        if native {
+            self.saved_results.insert(job, (id, input, saved));
+        }
     }
 
     pub fn open_paths(&mut self, paths: Vec<PathBuf>) {
@@ -518,6 +582,10 @@ impl App {
 
     /// Can this tool run right now?
     pub fn tool_available(&self, tool: &tools::Tool) -> bool {
+        self.tool_available_for(tool, self.layers.selected())
+    }
+
+    fn tool_available_for(&self, tool: &tools::Tool, layer: Option<&Layer>) -> bool {
         use crate::gdal::toolchain;
         use crate::layer::LayerSource;
         use crate::tools::{Accepts, Needs};
@@ -533,12 +601,8 @@ impl App {
         }
         match tool.accepts {
             Accepts::Any => true,
-            Accepts::Raster => {
-                self.layers.selected().map(|l| l.source()) == Some(LayerSource::Raster)
-            }
-            Accepts::Vector => {
-                self.layers.selected().map(|l| l.source()) == Some(LayerSource::Vector)
-            }
+            Accepts::Raster => layer.map(|l| l.source()) == Some(LayerSource::Raster),
+            Accepts::Vector => layer.map(|l| l.source()) == Some(LayerSource::Vector),
         }
     }
 
@@ -603,19 +667,16 @@ impl App {
         }
         self.params.csv_input = Some(input.clone());
 
-        let default_name = format!(
-            "{}.gpkg",
-            input
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "points".into())
-        );
-        let Some(output) = rfd::FileDialog::new()
-            .set_file_name(&default_name)
-            .set_directory(input.parent().unwrap_or(Path::new(".")))
-            .save_file()
-        else {
-            return;
+        let output = match crate::temporary::result_path(
+            &input,
+            tool.id,
+            tool.result_extension(&self.params),
+        ) {
+            Ok(path) => path,
+            Err(e) => {
+                self.log.error(e);
+                return;
+            }
         };
 
         let request = tools::Request {
@@ -629,7 +690,11 @@ impl App {
             sensor_args: Vec::new(),
         };
         self.note_recent_tool(tool.id);
-        self.log.info(format!("{} started", tool.name));
+        self.log.info(format!(
+            "{} started; temporary result: {}",
+            tool.name,
+            request.output.display()
+        ));
         self.jobs
             .spawn(tool.name, move |ctx| tools::execute(&request, &ctx));
     }
@@ -638,6 +703,10 @@ impl App {
         self.layer_updates
             .values()
             .any(|(ids, _, _)| ids.contains(&id))
+            || self
+                .saved_results
+                .values()
+                .any(|(layer, _, _)| *layer == id)
     }
 
     fn queue_layer_update(
@@ -731,6 +800,10 @@ impl App {
         let Some(tool) = tools::find(id) else {
             return;
         };
+        if !self.tool_available(tool) {
+            self.log.error(self.tool_unavailable_reason(tool));
+            return;
+        }
         if !tool.needs_selection() {
             self.run_sourceless_tool(tool);
             return;
@@ -740,22 +813,16 @@ impl App {
             return;
         };
 
-        let default_name = format!(
-            "{}_{}.{}",
-            layer
-                .path
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "output".into()),
+        let output = match crate::temporary::result_path(
+            &layer.path,
             tool.id,
-            tool.output_ext
-        );
-        let Some(output) = rfd::FileDialog::new()
-            .set_file_name(&default_name)
-            .set_directory(layer.path.parent().unwrap_or(Path::new(".")))
-            .save_file()
-        else {
-            return;
+            tool.result_extension(&self.params),
+        ) {
+            Ok(path) => path,
+            Err(e) => {
+                self.log.error(e);
+                return;
+            }
         };
 
         let mut params = self.params.clone();
@@ -775,7 +842,11 @@ impl App {
         };
 
         self.note_recent_tool(tool.id);
-        self.log.info(format!("{} started", tool.name));
+        self.log.info(format!(
+            "{} started; temporary result: {}",
+            tool.name,
+            request.output.display()
+        ));
         self.jobs
             .spawn(tool.name, move |ctx| tools::execute(&request, &ctx));
     }
@@ -787,6 +858,23 @@ impl App {
     }
 
     /// Advance the assistant: collect replies, run what may run, send back.
+    fn pump_chatgpt(&mut self, ctx: &egui::Context) {
+        for call in self.chatgpt.poll() {
+            self.execute_chatgpt_tool(call);
+        }
+        if let Some(url) = self.chatgpt.browser_url.take() {
+            ctx.open_url(egui::OpenUrl::new_tab(url));
+        }
+    }
+
+    fn execute_chatgpt_tool(&mut self, call: ToolCall) {
+        let (result, _) = self.execute_ai_tool(&call);
+        // A geoprocessing call answers only after its data is actually loaded.
+        if !self.ai_jobs.values().any(|pending| pending.id == call.id) {
+            self.chatgpt.complete_tool(&result);
+        }
+    }
+
     fn pump_assistant(&mut self) {
         for call in self.assistant.poll() {
             let (result, summary) = self.execute_ai_tool(&call);
@@ -856,7 +944,7 @@ impl App {
                 Some(text) => match crs::parse(text) {
                     Ok(_) => {
                         self.set_project_crs(text);
-                        ToolResult::ok(call, format!("Project CRS is now {text}."))
+                        ToolResult::ok(call, format!("Requested project CRS {text}; any required layer reprojection runs in the background. Check project_status after it finishes."))
                     }
                     Err(e) => ToolResult::error(call, e.to_string()),
                 },
@@ -882,26 +970,6 @@ impl App {
                 format!("No tool called {tool_id}. Call list_geoprocessing_tools."),
             );
         };
-        if !self.tool_available(tool) {
-            return ToolResult::error(call, self.tool_unavailable_reason(tool));
-        }
-        let Some(output) = call.str_arg("output_path").map(PathBuf::from) else {
-            return ToolResult::error(call, "No output_path given.");
-        };
-        if output
-            .parent()
-            .map(|p| !p.as_os_str().is_empty() && !p.is_dir())
-            == Some(true)
-        {
-            return ToolResult::error(
-                call,
-                format!(
-                    "The folder {} does not exist.",
-                    output.parent().unwrap().display()
-                ),
-            );
-        }
-
         let mut params = self.params.clone();
         params.clip_extent = Some(self.view.visible_extent());
         if let Some(object) = call.arguments.get("parameters") {
@@ -913,6 +981,12 @@ impl App {
             let Some(layer) = self.layers.get(id) else {
                 return ToolResult::error(call, "No layer with that id. Call list_layers.");
             };
+            if !self.tool_available_for(tool, Some(layer)) {
+                return ToolResult::error(
+                    call,
+                    "The requested layer type or installed dependencies do not support this tool.",
+                );
+            }
             (
                 layer.path.clone(),
                 layer.as_vector().map(|v| v.layer_name.clone()),
@@ -931,6 +1005,22 @@ impl App {
             }
         };
 
+        let output = match call.str_arg("output_path") {
+            Some(path) => PathBuf::from(path),
+            None => {
+                match crate::temporary::result_path(&input, tool.id, tool.result_extension(&params))
+                {
+                    Ok(path) => path,
+                    Err(e) => return ToolResult::error(call, e),
+                }
+            }
+        };
+        if output
+            .parent()
+            .is_some_and(|p| !p.as_os_str().is_empty() && !p.is_dir())
+        {
+            return ToolResult::error(call, "The output folder does not exist.");
+        }
         let sensor_args = tools::sensor_args(sensor.as_ref(), params.band_a, params.band_b);
         let request = tools::Request {
             tool,
@@ -943,9 +1033,19 @@ impl App {
             sensor_args,
         };
         self.note_recent_tool(tool.id);
-        let job = self
-            .jobs
-            .spawn(tool.name, move |ctx| tools::execute(&request, &ctx));
+        let target = self.project_crs.clone();
+        let job = self.jobs.spawn(tool.name, move |ctx| {
+            let mut output = tools::execute(&request, &ctx)?;
+            for (path, _) in std::mem::take(&mut output.outputs) {
+                ctx.check()?;
+                let mut loaded = load_path(&path, &target)?;
+                output.prepared.append(&mut loaded.prepared);
+                output
+                    .message
+                    .push_str(&format!("\nResult loaded from {}", path.display()));
+            }
+            Ok(output)
+        });
         // The real answer arrives when the job finishes; it is routed back
         // to the model there rather than guessed at now.
         self.ai_jobs.insert(job, call.clone());
@@ -1042,6 +1142,35 @@ impl App {
             return;
         }
         match action {
+            Action::ChatGptConnect => self.chatgpt.connect(ctx.clone()),
+            Action::ChatGptAsk(mode, text) => {
+                let system = if mode == crate::ai::chatgpt::Mode::Gis {
+                    self.system_prompt()
+                } else {
+                    String::new()
+                };
+                self.chatgpt.ask(mode, text, system);
+            }
+            Action::ChatGptDecision(index, approved) => {
+                if let Some(call) = self.chatgpt.decide(index, approved) {
+                    self.execute_chatgpt_tool(call);
+                }
+            }
+            Action::ChatGptStop => self.chatgpt.interrupt(),
+            Action::ClearTemporaryResults => {
+                if self.jobs.is_busy() || self.chatgpt.is_busy() {
+                    self.log
+                        .warn("Wait for active jobs before clearing unused results.");
+                } else {
+                    let protected: Vec<_> = self.layers.iter().map(|l| l.path.clone()).collect();
+                    let candidates = crate::temporary::unused_results(&protected);
+                    self.jobs.spawn("Clearing unused temporary results", move |ctx| {
+                        ctx.check()?;
+                        let count = crate::temporary::clear_results(&candidates, &protected)?;
+                        Ok(JobOutput::message(format!("Cleared {count} unused GeoverseGIS temporary result folder(s). Loaded layers and other /tmp files kept.")))
+                    });
+                }
+            }
             Action::NewProject => self.request_project_action(ProjectIntent::New, ctx),
             Action::OpenProject => {
                 if let Some(path) = rfd::FileDialog::new()
@@ -1265,7 +1394,7 @@ impl App {
                 }
             }
         }
-        let _ = ctx;
+        ctx.request_repaint();
     }
 
     fn collect_jobs(&mut self, ctx: &egui::Context) {
@@ -1342,6 +1471,29 @@ impl App {
                 }
                 continue;
             }
+            if let Some((id, source, saved)) = self.saved_results.remove(&finished.id) {
+                match finished.result {
+                    Ok(mut output) if output.prepared.len() == 1 => {
+                        let mut replacement =
+                            layer_from_prepared(ctx, output.prepared.remove(0), 0);
+                        saved.apply(&mut replacement);
+                        if let Some(layer) = self.layers.get_mut(id).filter(|l| l.path == source) {
+                            layer.path = saved.path;
+                            layer.data = replacement.data;
+                            layer.extent = replacement.extent;
+                            layer.notes = replacement.notes;
+                            layer.sensor = replacement.sensor;
+                            self.raster_display_drafts.remove(&id);
+                        }
+                        self.log.success(output.message);
+                    }
+                    Ok(_) => self
+                        .log
+                        .error("Saved result could not be reloaded; current layer kept."),
+                    Err(e) => self.log.error(e),
+                }
+                continue;
+            }
             // A job the assistant started owes the model an answer, not just
             // a log line, or the conversation stalls on a result it never
             // receives.
@@ -1363,7 +1515,11 @@ impl App {
                     call.summary(),
                     if result.is_error { "failed" } else { "done" }
                 );
-                self.assistant.record(result, summary);
+                if call.id.starts_with("codex:") {
+                    self.chatgpt.complete_tool(&result);
+                } else {
+                    self.assistant.record(result, summary);
+                }
                 self.assistant.job_landed();
             }
 
@@ -1470,6 +1626,10 @@ impl App {
                         ui.menu_button("Save As…", |_| {});
                     }
                 });
+                ui.separator();
+                if ui.add_enabled(idle && !self.chatgpt.is_busy(), egui::Button::new("Clear unused temporary results")).on_hover_text("Only unused GeoverseGIS result folders; loaded layers and other running instances are kept.").clicked() {
+                    action = Some(Action::ClearTemporaryResults); ui.close_menu();
+                }
                 ui.separator();
                 if ui.button("Quit").clicked() {
                     action = Some(Action::Quit);
@@ -1885,6 +2045,7 @@ impl eframe::App for App {
         }
         self.collect_jobs(ctx);
         self.pump_assistant();
+        self.pump_chatgpt(ctx);
         self.pump_consoles();
 
         // Repaint continuously only while something is actually moving.
@@ -1893,6 +2054,9 @@ impl eframe::App for App {
         if self.jobs.is_busy()
             || self.terminal.is_some()
             || self.assistant.busy
+            || self.chatgpt.is_busy()
+            || self.chatgpt.login_pending
+            || (!self.chatgpt.ready && self.chatgpt.connected)
             || self.consoles.any_running()
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
@@ -2370,6 +2534,185 @@ fn load_vector(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ai_processing_targets_the_requested_layer_and_defaults_to_temporary_output() {
+        let t = gdal::toolchain();
+        if !t.can_view_rasters() || !t.can_view_vectors() {
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("geoversegis-ai-temp-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vector = dir.join("sites.geojson");
+        std::fs::write(&vector,r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"name":"A"},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#).unwrap();
+        let raster = dir.join("raster.tif");
+        gdal::run(
+            "gdal_create",
+            &[
+                "-of",
+                "GTiff",
+                "-outsize",
+                "4",
+                "4",
+                "-burn",
+                "42",
+                "-a_srs",
+                "EPSG:4326",
+                "-a_ullr",
+                "0",
+                "4",
+                "4",
+                "0",
+                raster.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::default();
+        app.open_path(vector);
+        drain_jobs(&mut app, &ctx);
+        let vector_id = app.layers.selected.unwrap();
+        app.open_path(raster);
+        drain_jobs(&mut app, &ctx);
+        assert!(app.layers.selected().unwrap().as_raster().is_some());
+        let call = ToolCall {
+            id: "ai-temp-test".into(),
+            name: "run_geoprocessing".into(),
+            arguments: serde_json::json!({"tool_id":"vector_export","layer_id":vector_id,"parameters":{"export_format":"FlatGeobuf"}}),
+        };
+        let result = app.run_ai_geoprocessing(&call);
+        assert!(!result.is_error, "{}", result.content);
+        drain_jobs(&mut app, &ctx);
+        assert_eq!(app.layers.len(), 3);
+        let result = app.layers.selected().unwrap();
+        assert!(result.is_temporary());
+        assert_eq!(result.path.extension().unwrap(), "fgb");
+        assert_eq!(result.as_vector().unwrap().data.features.len(), 1);
+        assert_eq!(
+            app.params.export_format, "GPKG",
+            "AI call changed the user's toolbox draft parameters"
+        );
+        std::fs::remove_dir_all(result.path.parent().unwrap()).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn toolbox_results_load_from_tmp_and_can_be_saved_manually_without_duplicates() {
+        let t = gdal::toolchain();
+        if !t.can_run_indices() || !t.can_view_vectors() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "geoversegis-toolbox-temp-test-{}",
+            std::process::id()
+        ));
+        gdal::run(
+            t.python.as_deref().unwrap(),
+            &[
+                concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/make_demo.py"),
+                dir.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        let source = dir.join("landscape.tif");
+        let original = std::fs::read(&source).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::default();
+        app.open_path(source.clone());
+        drain_jobs(&mut app, &ctx);
+        let source_id = app.layers.selected.unwrap();
+        let mut temporary = Vec::new();
+        for expected in [2, 3] {
+            app.layers.selected = Some(source_id);
+            app.run_tool("raster_calculator");
+            drain_jobs(&mut app, &ctx);
+            assert_eq!(app.layers.len(), expected);
+            let layer = app.layers.selected().unwrap();
+            assert!(layer.is_temporary());
+            assert!(layer.path.starts_with("/tmp"));
+            assert!(layer.path.is_file());
+            assert_eq!(layer.as_raster().unwrap().info.band_count(), 1);
+            temporary.push(layer.path.clone());
+        }
+        assert_ne!(temporary[0], temporary[1]);
+        let raster_result_id = app.layers.selected.unwrap();
+        let raster_result = app.layers.selected().unwrap().path.clone();
+        app.run_tool("raster_calculator");
+        drain_jobs(&mut app, &ctx);
+        // The selected result has one band, so the default B2 expression fails.
+        assert_eq!(app.layers.len(), 3, "failed tool added an invalid layer");
+        let before_save = app.project_snapshot();
+        app.save_layer_to(raster_result_id, raster_result.clone(), "GTiff");
+        drain_jobs(&mut app, &ctx);
+        assert_eq!(
+            app.project_snapshot(),
+            before_save,
+            "failed Save As changed the layer"
+        );
+        let permanent = dir.join("kept.tif");
+        assert!(
+            !permanent.exists(),
+            "a tool saved a permanent file before Save As"
+        );
+        app.save_layer_to(raster_result_id, permanent.clone(), "GTiff");
+        assert!(app.layer_is_loading(raster_result_id));
+        drain_jobs(&mut app, &ctx);
+        assert_eq!(app.layers.len(), 3);
+        let kept = app.layers.get(raster_result_id).unwrap();
+        assert_eq!(kept.path, permanent);
+        assert!(!kept.is_temporary());
+        assert_eq!(kept.as_raster().unwrap().info.path, permanent);
+        assert!(app
+            .project_snapshot()
+            .layers
+            .iter()
+            .any(|l| l.path == permanent));
+        assert!(
+            raster_result.is_file(),
+            "another layer may still depend on the temporary input"
+        );
+
+        app.open_path(dir.join("sites.geojson"));
+        drain_jobs(&mut app, &ctx);
+        app.params.export_format = "GeoJSON";
+        app.run_tool("vector_export");
+        drain_jobs(&mut app, &ctx);
+        let vector_id = app.layers.selected.unwrap();
+        let exported = app.layers.get(vector_id).unwrap();
+        assert!(exported.is_temporary());
+        assert_eq!(exported.path.extension().unwrap(), "geojson");
+        assert_eq!(exported.as_vector().unwrap().data.features.len(), 2);
+        temporary.push(exported.path.clone());
+        let count = app.layers.len();
+        app.save_layer_to(vector_id, dir.join("kept.gpkg"), "GPKG");
+        drain_jobs(&mut app, &ctx);
+        assert_eq!(app.layers.len(), count);
+        let kept = app.layers.get(vector_id).unwrap();
+        assert!(!kept.is_temporary());
+        assert_eq!(kept.as_vector().unwrap().data.features.len(), 2);
+
+        if t.can_run_r_spatial() {
+            let csv = dir.join("points.csv");
+            std::fs::write(&csv, "name,lon,lat\nA,106.8,-6.2\n").unwrap();
+            app.params.csv_input = Some(csv);
+            app.params.csv_x = "lon".into();
+            app.params.csv_y = "lat".into();
+            app.layers.selected = None;
+            app.run_tool("csv_to_layer");
+            drain_jobs(&mut app, &ctx);
+            assert_eq!(app.layers.len(), count + 1);
+            let result = app.layers.selected().unwrap();
+            assert!(result.is_temporary());
+            assert_eq!(result.as_vector().unwrap().data.features.len(), 1);
+            temporary.push(result.path.clone());
+        }
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+        for path in temporary {
+            std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn multiband_display_edits_reload_and_crs_changes_preserve_layers_and_sources() {

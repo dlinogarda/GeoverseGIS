@@ -105,6 +105,30 @@ cargo run --release --locked -j 4 -- \
     /tmp/geoversegis-demo/landscape.tif /tmp/geoversegis-demo/sites.geojson
 ```
 
+## Temporary processing results
+
+Running a toolbox/ribbon tool writes its output into a unique folder under
+`/tmp/geoversegis-result-*` on Linux and automatically loads it into Layers.
+There is no output save dialog when processing starts, including CSV-to-layer.
+Repeated runs create separate results and leave input data unchanged. A vector
+format conversion uses the selected format's extension.
+
+Results are marked **[temporary]** in Layers. Use a layer's **Save As** menu or
+**File > Save As** to choose where to keep a result. Saving a temporary raster
+as GeoTIFF or a vector as GeoPackage switches that same layer to the saved file,
+keeping its ID, order and display settings. Other formats are exported as
+separate copies. The temporary input is retained because other results may
+still depend on it.
+
+A project file references temporary results but does not embed them. Save any
+results you want to keep before relying on the project after `/tmp` is cleaned.
+The app does not automatically delete processing results when a job ends.
+Use **File > Clear unused temporary results** to remove marked GeoverseGIS result
+folders that are not used by loaded layers. Cleanup is disabled while jobs or
+the ChatGPT assistant are working. It preserves other running instances' result
+folders and does not clear arbitrary `/tmp` files. Each click scans again, so
+results removed from Layers become eligible for the next cleanup.
+
 ## Projects and exports
 
 Use **File > New project / Open project / Save project / Save project as**.
@@ -201,14 +225,62 @@ Click **Terminal** for a separate shell running with your user permissions.
 Processing messages and errors appear in **Log**. **Metadata** exposes source,
 band and discovered satellite-product details.
 
-## AI assistant
+## AI assistant: two separate modes
 
-Open **Assistant > AI settings** to configure an Anthropic or OpenAI provider,
-model and API key. Alternatively set `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`
-before launching. Keys are kept outside project files and are not part of a
-source archive. Read-only tool calls can run directly; proposed writes and
-project changes appear for approval. Layer data is not automatically uploaded
-as a raster or vector file, but assistant requests include project context.
+**GIS Tools** and **Code Changes** have separate conversations and draft inputs.
+Switch modes at the top of the Assistant panel.
+
+### ChatGPT account sign-in
+
+Install the official [Codex CLI](https://developers.openai.com/codex/cli), ensure
+`codex` is on PATH (validated with **0.163.0**), then choose **ChatGPT account (Codex)** and **Continue with
+ChatGPT**. Authentication opens in your system browser. GeoverseGIS uses the
+local Codex app-server and never reads or copies its OAuth tokens. If Codex is
+already signed in with a ChatGPT account, that connection can be reused.
+Access, model availability and usage limits depend on your account and plan.
+
+Disconnect stops GeoverseGIS's connection and keeps the Codex login. You can
+cancel a pending sign-in. Model selection is optional; leaving the model blank
+uses your Codex default. This integration is for the local/open-source desktop
+app and uses experimental Codex app-server APIs. This account connection is not
+for commercial or hosted services; those should use the dedicated Sign in with
+ChatGPT integration instead. See the [official app-server documentation](https://learn.chatgpt.com/docs/app-server).
+
+### GIS Tools
+
+Ask about loaded layers or request processing with parameters, for example
+“buffer this layer by 500 metres” or “calculate (B2-B1)/(B2+B1)”. The model sees
+the registered GIS functions. Changes and processing calls wait for approval;
+read-only calls can run directly. Results default to `/tmp`, load into Layers,
+and can be saved manually. Tool parameters supplied by the model apply to that
+call without changing the parameters you have drafted in the toolbox.
+
+ChatGPT's GIS conversation starts with a read-only sandbox, shell access
+disabled and no `run_console` function. Source changes belong in Code Changes.
+The existing **OpenAI API key** and **Anthropic API key** connections remain
+available for GIS chat, including their existing console tool.
+
+### Code Changes
+
+Choose the GeoverseGIS source folder, then ask to add, fix or modify a tool.
+This creates a different Codex thread without the GIS dynamic tools. It starts
+read-only, with interactive approval requests for commands and file changes.
+The panel shows command details and proposed changes when supplied by Codex;
+approve or decline each request. Activity and replies stay in the Code Changes
+conversation. A modified Rust application needs a rebuild and restart; editing
+a file does not replace the running binary. Python helper changes take effect
+when the helper is run again.
+
+### API-key connections
+
+For the existing API route, select OpenAI or Anthropic in GIS Tools and open
+Assistant settings to configure a model and key. Alternatively set
+`OPENAI_API_KEY` or `ANTHROPIC_API_KEY` before launching. These keys stay in memory
+and are not included in project files or source archives. This is a separate
+connection method from signing in with a ChatGPT account.
+
+Assistant requests include project context. Review any proposed operations and
+code before approving them.
 
 ## Command line and scripts
 
@@ -231,10 +303,11 @@ cargo build --release --locked -j 4
 ./target/release/geoversegis --check
 ```
 
-The current suite has **287 Rust tests and 35 Python tests**. Coverage includes
+The current suite has **300 Rust tests and 35 Python tests**. Coverage includes
 real GDAL/OGR processing and exports, project round trips, NoData, REPL input,
 RGB/grayscale previews, band changes, reload preservation, failed reprojection,
-source-file protection and compact panel layouts. Integration tests that need
+source-file protection, compact panel layouts, separate assistant modes,
+Codex protocol and approval handling, and temporary-result cleanup. Integration tests that need
 external components skip their checks when those components are unavailable;
 run `--check` before interpreting results on another machine.
 
@@ -242,6 +315,8 @@ run `--check` before interpreting results on another machine.
 
 ```text
 src/lib.rs       Shared application and GIS components
+src/ai/          API providers, ChatGPT/Codex client and tool approvals
+src/temporary.rs Persistent temporary results and scoped cleanup
 src/main.rs      Desktop entry point and command-line handling
 src/app.rs       State, actions, background loads and display updates
 src/gdal/        GDAL/OGR discovery, dataset readers and raster previews
