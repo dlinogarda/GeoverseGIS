@@ -1,0 +1,9 @@
+/target
+**/__pycache__/
+*.pyc
+
+/dist/
+.env
+.env.*
+!.env.example
+*.gvg
