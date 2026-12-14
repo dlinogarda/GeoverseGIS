@@ -106,6 +106,8 @@ list to scroll while dragging. Layer actions live in the right-click menu.
 Click the arrow beside a layer to expand or collapse its details. A collapsed
 layer stays on one line even while selected; clicking its name again keeps the
 details collapsed until you reopen them with the arrow.
+Raster layers use a grid icon; vector layers use a polygon with vertex dots.
+These icons are drawn by the app and do not require an icon font.
 
 A multispectral stack may need a product-specific band combination. The default
 RGB fallback uses the first three data bands when colour metadata is absent;

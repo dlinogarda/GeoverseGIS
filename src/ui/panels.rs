@@ -12,6 +12,54 @@ struct LayerDrag {
     ids: Vec<u64>,
 }
 
+/// Draw layer types without relying on optional Unicode font glyphs.
+fn layer_type_icon(ui: &mut egui::Ui, source: LayerSource) -> egui::Response {
+    let response = ui.allocate_response(
+        egui::vec2(16.0, ui.spacing().interact_size.y),
+        egui::Sense::click_and_drag(),
+    );
+    let rect = egui::Rect::from_center_size(response.rect.center(), egui::vec2(14.0, 14.0));
+    let painter = ui.painter();
+    match source {
+        LayerSource::Raster => {
+            let colors = [
+                egui::Color32::from_rgb(89, 146, 191),
+                egui::Color32::from_rgb(142, 190, 222),
+                egui::Color32::from_rgb(202, 223, 236),
+            ];
+            let cell = rect.width() / 3.0;
+            for row in 0..3 {
+                for col in 0..3 {
+                    let tile = egui::Rect::from_min_size(
+                        rect.min + egui::vec2(col as f32 * cell, row as f32 * cell),
+                        egui::Vec2::splat(cell),
+                    )
+                    .shrink(0.5);
+                    painter.rect_filled(tile, 0.0, colors[(row + col) % colors.len()]);
+                }
+            }
+        }
+        LayerSource::Vector => {
+            let points = vec![
+                rect.left_bottom() + egui::vec2(1.0, -1.0),
+                rect.left_top() + egui::vec2(3.0, 1.0),
+                rect.right_top() + egui::vec2(-1.0, 4.0),
+                rect.right_bottom() + egui::vec2(-3.0, -2.0),
+            ];
+            let color = egui::Color32::from_rgb(135, 204, 158);
+            painter.add(egui::Shape::convex_polygon(
+                points.clone(),
+                egui::Color32::from_rgba_unmultiplied(87, 157, 113, 90),
+                egui::Stroke::new(1.0_f32, color),
+            ));
+            for point in points {
+                painter.circle_filled(point, 1.5, color);
+            }
+        }
+    }
+    response
+}
+
 /// The layer list, with visibility, ordering and selection.
 pub fn layers_panel(ui: &mut egui::Ui, app: &mut App) -> Option<Action> {
     let mut action = None;
@@ -62,10 +110,6 @@ pub fn layers_panel(ui: &mut egui::Ui, app: &mut App) -> Option<Action> {
                     continue;
                 };
                 let is_selected = selected_ids.contains(id);
-                let icon = match layer.data {
-                    LayerData::Raster(_) => "▦",
-                    LayerData::Vector(_) => "◇",
-                };
                 let details = layer.details();
                 let row = ui.horizontal(|ui| {
                     let (_, rect) =
@@ -100,8 +144,9 @@ pub fn layers_panel(ui: &mut egui::Ui, app: &mut App) -> Option<Action> {
                     });
                     ui.checkbox(&mut layer.visible, "")
                         .on_hover_text("Show or hide this layer");
+                    let icon_response = layer_type_icon(ui, layer.source());
                     let label = format!(
-                        "{icon}  {}{}",
+                        "{}{}",
                         layer.name,
                         if layer.is_temporary() {
                             " [temporary]"
@@ -116,7 +161,7 @@ pub fn layers_panel(ui: &mut egui::Ui, app: &mut App) -> Option<Action> {
                                 .frame(false)
                                 .sense(egui::Sense::click_and_drag())
                                 .truncate(),
-                        )).inner
+                        )).inner.union(icon_response)
                         .on_hover_cursor(egui::CursorIcon::Grab)
                         .on_hover_text(format!(
                             "{}\n{details}\nDrag up or down to reorder. Right-click for layer actions.\nCtrl/Cmd-click to select multiple layers.",
